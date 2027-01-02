@@ -1,9 +1,12 @@
+import copy
 import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -199,6 +202,116 @@ class Contracts(unittest.TestCase):
         # What only the larger fixture has is refused on the others.
         self.assertEqual(phase.refusal("typed rows", "small"), (6, "query_failed"))
         self.assertIsNone(phase.refusal("typed rows", "large"))
+
+    def test_a_run_names_the_query_that_is_published(self):
+        query = {"name": "customer_by_id", "publication": "pub_" + "0f" * 16, "revision": 1}
+        ran = lambda of: answer([("name", phase.V)], [["Customer 4242"]], query=of)
+        bad = [None, [], "customer_by_id", {}, {**query, "more": 1}]
+        bad += [{key: value for key, value in query.items() if key != lacking} for lacking in query]
+        bad += [{**query, "name": value} for value in (None, "another", ["customer_by_id"])]
+        bad += [{**query, "revision": value} for value in (None, 0, 2, "1", 1.0, True)]
+        bad += [{**query, "publication": value} for value in (
+            None, 1, "", "0f" * 16, "pub_" + "0F" * 16, "pub_" + "0f" * 15, "pub_" + "0f" * 17, "pub_" + "0g" * 16, query["publication"] + "\n")]
+        for one in bad:
+            self.assertIsNotNone(self.wrong("run", ran(one)), one)
+        lacking = ran(query)
+        del lacking["stdout"]["query"]
+        before = copy.deepcopy(lacking)
+        # Judged again, an answer is what it was and comes to the same.
+        self.assertEqual(self.wrong("run", lacking), self.wrong("run", lacking))
+        self.assertIsNotNone(self.wrong("run", lacking))
+        self.assertEqual(lacking, before)
+        whole = ran(query)
+        for _ in range(2):
+            self.assertIsNone(self.wrong("run", whole))
+        self.assertEqual(whole, ran(query))
+
+
+class SharedJail(Folder):
+    def test_the_roles_are_asked_one_after_the_other(self):
+        os.makedirs(os.path.join(self.folder, "data"))
+        with open(os.path.join(self.folder, "data", "expected.json"), "w") as file:
+            file.write("{}")
+        out, calls, fails = os.path.join(self.folder, "out.json"), [], [True]
+        caller = threading.current_thread()
+
+        def jailed(tree, apps, *words):
+            self.assertIs(threading.current_thread(), caller)
+            calls.append((tree, os.path.basename(apps), words))
+            if fails[0]:
+                raise RuntimeError("the jail failed")
+            return {"a": {"stdout": 1}}
+
+        args = types.SimpleNamespace(parent="p", candidate="c", out=out)
+        with (
+            mock.patch.object(phase, "WORK", self.folder), mock.patch.object(phase, "jail", lambda: "tree"),
+            mock.patch.object(phase, "paired", lambda _: {role: {"programs": {}} for role in phase.ROLES}),
+            mock.patch.object(phase, "copied", lambda *_: None), mock.patch.object(phase, "broken", lambda *_: {}),
+            mock.patch.object(phase, "jailed", jailed), mock.patch("builtins.print"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "the jail failed"):
+                phase.parity(args)
+            # The first failure ends it, before the other role and any result.
+            self.assertEqual([role for _, role, _ in calls], ["parent"])
+            self.assertFalse(os.path.exists(out))
+            fails[0] = False
+            calls.clear()
+            self.assertFalse(phase.parity(args))
+        self.assertEqual(calls, [("tree", role, ("inside", "compare")) for role in phase.ROLES])
+        self.assertTrue(os.path.exists(out))
+
+
+class Prepared(Folder):
+    def test_a_database_has_its_name_only_once_it_is_whole(self):
+        data, written, fails = os.path.join(self.folder, "data"), [], ["large"]
+
+        def make_data(folder):
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "duckdb.sql"), "w") as file:
+                file.write("SELECT 1;")
+
+        def run(words, **_):
+            if words[0] != "writer":
+                return
+            file = words[3]
+            name = os.path.basename(file).removesuffix(".duckdb")
+            written.append(name)
+            self.assertEqual(os.path.dirname(os.path.dirname(file)), self.folder)
+            self.assertNotEqual(os.path.dirname(file), data)
+            self.assertFalse(os.path.exists(os.path.join(data, f"{name}.duckdb")), "it has its name before it is whole")
+            with open(file, "w") as half:
+                half.write("half")
+            if name in fails:
+                raise subprocess.CalledProcessError(1, words)
+            with open(file, "w") as whole:
+                whole.write(f"whole {name}")
+
+        def there():
+            return {name for name in os.listdir(data) if not name.endswith(".sql")}
+
+        def read(name):
+            with open(os.path.join(data, name)) as file:
+                return file.read()
+
+        args = types.SimpleNamespace(writer="writer")
+        with (
+            mock.patch.object(phase, "WORK", self.folder), mock.patch.object(phase, "jail") as jail,
+            mock.patch.object(audit, "make_data", make_data), mock.patch.object(phase.subprocess, "run", run),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                phase.prepare(args)
+            self.assertEqual(there(), {"small.duckdb"})
+            self.assertEqual(os.listdir(self.folder), ["data"])
+            jail.assert_not_called()
+            fails.clear()
+            phase.prepare(args)  # the retry writes what failed, and only that
+            self.assertEqual(written, ["small", "large", "large"])
+            phase.prepare(args)
+            self.assertEqual(written, ["small", "large", "large"])
+        self.assertEqual(there(), {"small.duckdb", "large.duckdb"})
+        for name in ("small", "large"):
+            self.assertEqual(read(f"{name}.duckdb"), f"whole {name}")
+            self.assertEqual(os.stat(os.path.join(data, f"{name}.duckdb")).st_mode & 0o777, 0o644)
 
 
 class Parity(unittest.TestCase):

@@ -38,6 +38,13 @@ let go while it waits for quiet.
 Every answer is held to what the fixtures say it has to be: exit, members,
 types, rows, or the refusal's code. Two roles that fail alike do not pass.
 
+The archived campaign used the harness in `89c856d3`. After review we
+checked the saved parity answers again with stricter checks for the published
+query name, revision and identifier. We also repeated parity in a fresh jail
+with the same binaries. All 222 answers per role passed both checks. The
+updated harness stages new fixtures before publishing them and runs the two
+untimed parity roles sequentially. The timing samples are unchanged.
+
 ## Commands
 
 In bash, from the root of a checkout of `9845b7cc` that has these tools.

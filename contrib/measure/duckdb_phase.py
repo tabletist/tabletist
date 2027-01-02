@@ -21,7 +21,6 @@ answer, and lets go of it to wait where the machine is not quiet.
 """
 
 import argparse
-import concurrent.futures
 import fcntl
 import glob
 import hashlib
@@ -90,8 +89,12 @@ def prepare(args):
     for name, script in (("small", "duckdb.sql"), ("large", "large.sql")):
         file = os.path.join(data, f"{name}.duckdb")
         if not os.path.exists(file):
-            subprocess.run([args.writer, "write", os.path.join(data, script), file], check=True)
-            os.chmod(file, 0o644)
+            # Keep staging files outside data, whose contents the campaign hashes.
+            with tempfile.TemporaryDirectory(prefix=".new-", dir=WORK) as folder:
+                new = os.path.join(folder, f"{name}.duckdb")
+                subprocess.run([args.writer, "write", os.path.join(data, script), new], check=True)
+                os.chmod(new, 0o644)
+                os.replace(new, file)
     jail()
 
 
@@ -286,6 +289,15 @@ def table_names(engine, schema):
     return sorted([*audit.TABLES, *plain] if schema == "main" else plain)
 
 
+def published(ran):
+    """Whether `ran` names the one query the fixtures publish, and no more."""
+    return (
+        isinstance(ran, dict) and ran.keys() == {"name", "publication", "revision"}
+        and ran["name"] == "customer_by_id" and type(ran["revision"]) is int and ran["revision"] == 1
+        and isinstance(ran["publication"], str) and re.fullmatch("pub_[0-9a-f]{32}", ran["publication"]) is not None
+    )
+
+
 def wrong(name, engine, result, want):
     """Why `result` is not what `name` has to answer, or None. `want` is the
     audit's expected digests, Python's sqlite3's."""
@@ -369,10 +381,9 @@ def wrong(name, engine, result, want):
             "columns": [{"name": "name", "kind": "varchar" if duck else "text"}],
         }) or (None if re.fullmatch("pub_[0-9a-f]{32}", one["publication"]) else "has no publication")
     if name == "run":
-        ran = said.pop("query", None)
-        found = answered([("name", V)], [["Customer 4242"]])
-        said["query"] = ran
-        return found or (None if ran and ran.keys() == {"name", "publication", "revision"} else "has no query")
+        ran = said.get("query")
+        said = {key: value for key, value in said.items() if key != "query"}
+        return answered([("name", V)], [["Customer 4242"]]) or (None if published(ran) else f"is of another query: {str(ran)[:200]}")
     if name == "typed rows":
         rows = [[row, f"text {row}", f"{row}.25", f"2026-01-0{row} 12:30:00"] for row in (1, 2)] + [[3, None, None, None]]
         return answered([("id", I), ("f01", V), ("f02", ("numeric", "DECIMAL(12,2)")), ("f03", ("temporal", "TIMESTAMP"))], rows)
@@ -567,10 +578,8 @@ def parity(args):
     with tempfile.TemporaryDirectory(prefix="programs-") as folder:
         for role in ROLES:
             copied(getattr(args, role), os.path.join(folder, role), roles[role]["programs"])
-        # Nothing is timed here, so the two run at once.
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            asked = {role: pool.submit(jailed, tree, os.path.join(folder, role), "inside", "compare") for role in ROLES}
-            said = {role: one.result() for role, one in asked.items()}
+        # One after the other: they share the jail, whose first run makes its links.
+        said = {role: jailed(tree, os.path.join(folder, role), "inside", "compare") for role in ROLES}
     faults = {role: broken(said[role], want) for role in ROLES}
     found = differences(*(said[role] for role in ROLES))
     with open(args.out, "w") as file:
